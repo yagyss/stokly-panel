@@ -351,14 +351,22 @@ function buscarPorCodigo(products, codeRaw) {
 
 // ── Filtros por rango de tiempo (Ventas / Gastos / Finanzas) ─────────────────
 const RANGOS = [
-  { id:"todo", label:"Todo" }, { id:"dia", label:"Día" }, { id:"semana", label:"Semana" }, { id:"d15", label:"15 días" },
-  { id:"mes", label:"Mes" }, { id:"trim", label:"Trimestre" }, { id:"m6", label:"6 meses" }, { id:"an", label:"Año" },
+  { id:"todo", label:"Todo" }, { id:"dia", label:"Hoy" }, { id:"semana", label:"Semana" }, { id:"d15", label:"15 días" },
+  { id:"mes", label:"Este mes" }, { id:"trim", label:"Trimestre" }, { id:"m6", label:"6 meses" }, { id:"an", label:"Año" },
   { id:"custom", label:"Personalizado" },
 ];
-const RANGO_DIAS = { dia:0, semana:6, d15:14, mes:29, trim:89, m6:179, an:364 };
+const RANGO_DIAS = { dia:0, semana:6, d15:14, trim:89, m6:179, an:364 };
 function rangoAFechas(r) {
   if (!r || r.id === "todo") return { from:null, to:null };
   if (r.id === "custom") return { from: r.from || null, to: r.to || null };
+  // 📅 "Este mes" = del DÍA 1 al ÚLTIMO día del mes en curso
+  //    (antes era un rango móvil de 30 días que podía empezar en el mes pasado)
+  if (r.id === "mes") {
+    const hoy = hoyISO();
+    const anio = hoy.slice(0, 4), mes = hoy.slice(5, 7);
+    const ultimo = new Date(Date.UTC(+anio, +mes, 0)).toISOString().slice(0, 10);
+    return { from: `${anio}-${mes}-01`, to: ultimo };
+  }
   return { from: restarDiasISO(RANGO_DIAS[r.id] || 0), to: hoyISO() };
 }
 const rangoLabel = (r) => r.id === "custom" ? `${r.from || "…"} → ${r.to || "…"}` : ((RANGOS.find(x => x.id === r.id) || {}).label || "");
@@ -3065,6 +3073,9 @@ function Expenses({ expenses, setExpenses, totalExpenses, showToast, isMobile })
 function Finance({ products, sales, expenses, totalSales, totalExpenses, profit, isMobile, secInicial }) {
   const [sec, setSec] = useState(secInicial || "cashflow");
   const [rango, setRango] = useState({ id:"todo" });
+  // 💵 Efectivo REAL en efectivo que el dueño cuenta a mano (corrige lo que los registros no alcanzan a ver)
+  const [efectivo, setEfectivo] = useState(() => { try { return localStorage.getItem("stokly_efectivo") || ""; } catch (e) { return ""; } });
+  const cambiarEfectivo = (v) => { setEfectivo(v); try { localStorage.setItem("stokly_efectivo", v); } catch (e) { /* sin almacenamiento */ } };
   const sF = sales.filter(s => enRango(s.date, rango));
   const eF = expenses.filter(e => solapaRango(e, rango));
   // 💰 Lo que SÍ es ingreso confirmado en este rango (nada de pendientes)
@@ -3122,6 +3133,25 @@ function Finance({ products, sales, expenses, totalSales, totalExpenses, profit,
   const gastosPorCat = eF.reduce((acc, e) => { const c = e.category || "Otro"; acc[c] = (acc[c] || 0) + (e.amount || 0); return acc; }, {});
   const gastosLista = [...eF].sort((a, b) => (b.amount || 0) - (a.amount || 0));
   const rg = rangoAFechas(rango);
+  // 🛒 INVERSIÓN EN INVENTARIO: lo que costó la mercancía INGRESADA en el rango.
+  //    NO se crea ningún gasto ni se tocan registros: es dinero que ya salió del
+  //    flujo al entrar la mercancía (se toma por la fecha en que se creó el producto).
+  const inversionDe = (p) => (Number(p.cost) || 0) * (Math.max(0, Number(p.stock) || 0) + Math.max(0, Number(p.sold) || 0));
+  const inversionR = products.reduce((a, p) => {
+    const f = p.addedAt || "";
+    if (!f) return a;
+    if (rg.from && f < rg.from) return a;
+    if (rg.to && f > rg.to) return a;
+    return a + inversionDe(p);
+  }, 0);
+  const inversionTotal = products.reduce((a, p) => a + inversionDe(p), 0);
+  // 💵 Lo que tus registros dicen que deberías tener en caja (todo el tiempo):
+  //    ventas confirmadas − gastos − inversión en inventario
+  const saldoReg = totalSales - totalExpenses - inversionTotal;
+  // 🧾 Flujo del rango YA con la inversión descontada
+  const flujoNeto = profitR - inversionR;
+  const efectivoNum = Number(efectivo) || 0;
+  const difEfectivo = efectivo === "" ? null : efectivoNum - saldoReg;
   const todasFechas = [...sales.map(s=>s.date), ...expenses.map(e=>e.date)].filter(Boolean).sort();
   const f0 = rg.from || todasFechas[0] || restarDiasISO(29);
   const t0 = rg.to || hoyISO();
@@ -3135,7 +3165,9 @@ function Finance({ products, sales, expenses, totalSales, totalExpenses, profit,
     return {
       l: dmISO(bf) + "–" + dmISO(bt),
       e: sF.filter(s => s.date >= bf && s.date <= bt).reduce((a,s)=>a+s.total,0),
-      s: eF.filter(x => { const ini = x.date || ""; const fin = x.dateEnd || ini; return fin >= bf && ini <= bt; }).reduce((a,x)=>a+x.amount,0),
+      // las salidas incluyen la inversión en inventario ingresado en el tramo
+      s: eF.filter(x => { const ini = x.date || ""; const fin = x.dateEnd || ini; return fin >= bf && ini <= bt; }).reduce((a,x)=>a+x.amount,0)
+        + products.reduce((a,p) => { const f = p.addedAt || ""; if (!f || f < bf || f > bt) return a; return a + inversionDe(p); }, 0),
     };
   });
   const maxCF = Math.max(...cfWeeks.map(d=>Math.max(d.e,d.s)),1);
@@ -3147,12 +3179,47 @@ function Finance({ products, sales, expenses, totalSales, totalExpenses, profit,
       </div>
       {sec==="cashflow" && (
         <div style={{ display:"flex", flexDirection:"column", gap:14 }}>
-          <div style={{ background:profitR>=0?"#23262C":"#3B2624", borderRadius:22, padding:isMobile?20:24, color:"white" }}>
-            <div style={{ fontSize:13, fontWeight:700, opacity:0.85, marginBottom:2 }}>{profitR>=0?"✅ Flujo positivo":"🚨 Flujo negativo"}{rango.id!=="todo"?" · "+rangoLabel(rango):""}</div>
-            <div style={{ fontSize:isMobile?32:44, fontWeight:900, marginBottom:14 }}>{fmt(profitR)}</div>
-            <div className="grid-2" style={{ maxWidth:400 }}>
-              <div style={{ background:"rgba(255,255,255,0.2)",borderRadius:13,padding:"10px 14px" }}><div style={{ fontSize:10,opacity:0.8,fontWeight:700,marginBottom:3 }}>ENTRADAS</div><div style={{ fontSize:18,fontWeight:900, color:C.greenOn }}>{fmt(totalSalesR)}</div></div>
-              <div style={{ background:"rgba(255,255,255,0.2)",borderRadius:13,padding:"10px 14px" }}><div style={{ fontSize:10,opacity:0.8,fontWeight:700,marginBottom:3 }}>SALIDAS</div><div style={{ fontSize:18,fontWeight:900, color:C.orangeOn }}>{fmt(totalExpensesR)}</div></div>
+          <div style={{ background:flujoNeto>=0?"#23262C":"#3B2624", borderRadius:22, padding:isMobile?20:24, color:"white" }}>
+            <div style={{ fontSize:13, fontWeight:700, opacity:0.85, marginBottom:2 }}>{flujoNeto>=0?"✅ Flujo positivo":"🚨 Flujo negativo"}{rango.id!=="todo"?" · "+rangoLabel(rango):""}</div>
+            <div style={{ fontSize:isMobile?32:44, fontWeight:900, marginBottom:6 }}>{fmt(flujoNeto)}</div>
+            <div style={{ fontSize:11.5, fontWeight:700, opacity:0.7, marginBottom:14 }}>entradas − salidas − inversión en inventario</div>
+            <div style={{ display:"flex", gap:8, flexWrap:"wrap", maxWidth:560 }}>
+              <div style={{ flex:"1 1 130px", background:"rgba(255,255,255,0.2)",borderRadius:13,padding:"10px 14px" }}><div style={{ fontSize:10,opacity:0.8,fontWeight:700,marginBottom:3 }}>ENTRADAS</div><div style={{ fontSize:18,fontWeight:900, color:C.greenOn }}>{fmt(totalSalesR)}</div></div>
+              <div style={{ flex:"1 1 130px", background:"rgba(255,255,255,0.2)",borderRadius:13,padding:"10px 14px" }}><div style={{ fontSize:10,opacity:0.8,fontWeight:700,marginBottom:3 }}>SALIDAS</div><div style={{ fontSize:18,fontWeight:900, color:C.orangeOn }}>{fmt(totalExpensesR)}</div></div>
+              <div style={{ flex:"1 1 130px", background:"rgba(255,255,255,0.2)",borderRadius:13,padding:"10px 14px" }}><div style={{ fontSize:10,opacity:0.8,fontWeight:700,marginBottom:3 }}>🛒 INVERSIÓN</div><div style={{ fontSize:18,fontWeight:900, color:C.amberOn }}>{fmt(inversionR)}</div></div>
+            </div>
+          </div>
+          {/* 💵 Efectivo REAL: lo que el dueño cuenta a mano, para corregir valores */}
+          <div className="card" style={{ padding:20 }}>
+            <div className="section-title">💵 Efectivo real en caja</div>
+            <div style={{ fontSize:12.5, color:C.muted, fontWeight:700, lineHeight:1.6, marginBottom:10 }}>
+              Escribe cuánto efectivo tienes de verdad. Se compara con lo que dicen tus registros (todo el tiempo) para corregir valores.
+            </div>
+            <input
+              className="stk-input"
+              type="number"
+              inputMode="decimal"
+              min="0"
+              placeholder="Ej: 1500000"
+              value={efectivo}
+              onChange={e => cambiarEfectivo(e.target.value)}
+              style={{ maxWidth:280, fontWeight:900, fontSize:16 }}
+            />
+            <div style={{ display:"flex", gap:8, flexWrap:"wrap", marginTop:12 }}>
+              <div style={{ background:C.bg, borderRadius:12, padding:"10px 14px", flex:"1 1 160px" }}>
+                <div style={{ fontSize:10.5, fontWeight:900, color:C.muted, textTransform:"uppercase", marginBottom:3 }}>Según tus registros</div>
+                <div style={{ fontSize:17, fontWeight:900 }}>{fmt(saldoReg)}</div>
+                <div style={{ fontSize:10.5, color:C.muted, fontWeight:700, marginTop:2, lineHeight:1.4 }}>ventas − gastos − inventario</div>
+              </div>
+              <div style={{ background: difEfectivo===null ? C.bg : (difEfectivo===0 ? C.greenLight : C.yellowLight), borderRadius:12, padding:"10px 14px", flex:"1 1 160px" }}>
+                <div style={{ fontSize:10.5, fontWeight:900, color:C.muted, textTransform:"uppercase", marginBottom:3 }}>Diferencia</div>
+                <div style={{ fontSize:17, fontWeight:900, color: difEfectivo===null ? C.muted : (difEfectivo===0 ? C.green : C.yellow) }}>
+                  {difEfectivo===null ? "—" : (difEfectivo===0 ? "¡Cuadra!" : (difEfectivo>0 ? "+" : "−") + fmt(Math.abs(difEfectivo)))}
+                </div>
+                <div style={{ fontSize:10.5, color:C.muted, fontWeight:700, marginTop:2, lineHeight:1.4 }}>
+                  {difEfectivo===null ? "aún no escribes tu efectivo" : (difEfectivo===0 ? "tus registros coinciden" : (difEfectivo>0 ? "tienes de más vs registros" : "te falta vs registros"))}
+                </div>
+              </div>
             </div>
           </div>
           <div className={isMobile?"":"desktop-2col"}>
